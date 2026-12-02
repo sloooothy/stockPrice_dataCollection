@@ -4,16 +4,41 @@ from pymongo import UpdateOne
 from pymongo.errors import ServerSelectionTimeoutError
 from dotenv import load_dotenv
 import pandas as pd
+import re
 
-def _initDB():
-    try:
-        load_dotenv()  # 這行一定要在讀取環境變數之前執行！
-        client = MongoClient(os.environ.get("MONGODB_URI"))
-        return client
-          
-    except ServerSelectionTimeoutError:
-         print("🛑 錯誤：ServerSelectionTimeoutError ")
+from datetime import datetime
+load_dotenv() # 這行一定要在讀取環境變數之前執行！
 
+class MongoDB_op:
+    """
+    USAGE:
+    with MongoDB_op() as client:
+      db = client["your_database_name"]
+      collection = db["your_collection_name"]
+      # 在這裡執行你的操作
+    # 離開 with 區塊時，會自動呼叫 __exit__ -> self.close()
+    """
+    def __init__(self, uri: str):
+        resolved_uri = uri or os.environ.get("MONGODB_URI")
+        if not resolved_uri:
+          raise ValueError("找不到 MONGODB_URI 環境變數")
+        self.client = MongoClient(resolved_uri)
+
+    def close(self):
+        """關閉資料庫連線物件"""
+        if self.client:
+            self.client.close()
+
+        def __enter__(self):
+            return self.client
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            self.close()
+            # 回傳 False（或預設 None）表示若區塊內發生例外，仍會正常往外拋出，不會被吃掉
+            return False
+
+
+#=====================update ==================================================================
 # 寫入單筆資料 (line by line)
 def write2DB_one(db_name, colleciotn_name,wr_data):
     db_client=_initDB()
@@ -65,30 +90,6 @@ def upsertDB_byQuery(db_name, colleciotn_name, wr_data, filter_query):
         db_client.close()
         return True
         
-# DB 讀出
-def readDB_byQuery(db_name, colleciotn_name, query_filter={}):
-    results_list=[]
-    db_client=_initDB()
-    try:
-        db = db_client[db_name]
-        collection = db[colleciotn_name]  
-        # 檢查符合條件的檔案數量
-        count = collection.count_documents(query_filter)
-
-        if count > 0:
-            print(f"✅ 找到 {count} 筆資料！")
-            # 再去執行 find() 把資料抓下來
-            cursor = collection.find(query_filter)
-            results_list = list(cursor)
-        else:
-            print("⚠️ 找不到任何資料。")
-
-    finally:
-        # 關閉連線
-        db_client.close()
-    
-    return results_list
-    
 # DB 寫入pd frame
 def writeDB_byPD(
     db_name,
@@ -152,6 +153,188 @@ def writeDB_byPD(
         if db_client is not None:
             db_client.close()
     
+#=====================================================================
+def _initDB():
+    try:
+        client = MongoClient(os.environ.get("MONGODB_URI"))
+        return client
+          
+    except ServerSelectionTimeoutError:
+         print("🛑 錯誤：ServerSelectionTimeoutError ")
+
+
+#======================read ===============================================        
+# DB 讀出
+def readDB_byQuery(db_name, colleciotn_name, query_filter={}):
+    results_list=[]
+    db_client=_initDB()
+    try:
+        db = db_client[db_name]
+        collection = db[colleciotn_name]  
+        # 檢查符合條件的檔案數量
+        count = collection.count_documents(query_filter)
+
+        if count > 0:
+            print(f"✅ 找到 {count} 筆資料！")
+            # 再去執行 find() 把資料抓下來
+            cursor = collection.find(query_filter)
+            results_list = list(cursor)
+        else:
+            print("⚠️ 找不到任何資料。")
+
+    finally:
+        # 關閉連線
+        db_client.close()
+    
+    return results_list
+
+#======================read 2===============================================  
+
+
+
+def normalize_to_yyyymmdd(date_str: str) -> str:
+    """將 '20261202'、'2026-12-02' 或 '115/12/02' 統一轉成西元 8 碼 'YYYYMMDD'"""
+    s = str(date_str).strip()
+    if re.fullmatch(r"\d{8}", s):
+        return s
+    parts = re.split(r"[/-]", s)
+    if len(parts) == 3:
+        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if y < 1911:
+            y += 1911
+        return f"{y:04d}{m:02d}{d:02d}"
+    raise ValueError(f"無法辨識的日期格式: {date_str}")
+
+
+def _roc_slash_to_yyyymmdd_expr(field_expr: str) -> dict:
+    """MongoDB 表達式：把 priceDate（如 '115/12/02'）轉成西元 8 碼字串（如 '20261202'）"""
+    parts = {"$split": [field_expr, "/"]}
+    ad_year_str = {
+        "$toString": {
+            "$add": [{"$toInt": {"$arrayElemAt": [parts, 0]}}, 1911]
+        }
+    }
+    month_str = {
+        "$let": {
+            "vars": {"m": {"$toString": {"$toInt": {"$arrayElemAt": [parts, 1]}}}},
+            "in": {
+                "$cond": [
+                    {"$eq": [{"$strLenCP": "$$m"}, 1]},
+                    {"$concat": ["0", "$$m"]},
+                    "$$m",
+                ]
+            },
+        }
+    }
+    day_str = {
+        "$let": {
+            "vars": {"d": {"$toString": {"$toInt": {"$arrayElemAt": [parts, 2]}}}},
+            "in": {
+                "$cond": [
+                    {"$eq": [{"$strLenCP": "$$d"}, 1]},
+                    {"$concat": ["0", "$$d"]},
+                    "$$d",
+                ]
+            },
+        }
+    }
+    return {"$concat": [ad_year_str, month_str, day_str]}
+
+
+def query_a_join_b_close_price(
+    db_name: str,
+    collection_a: str,
+    collection_b: str,
+    notice_date_condition,   # A.noticeDate 的條件（例如 "115/12/02"、"20261202" 或 {"$gte": "20261201", "$lte": "20261202"}）
+    inner_join: bool = True, # True = 只留有對到 B 的資料；False = B 沒對到時 closePrice 給 None
+):
+    """
+    1. 用 A.noticeDate 條件先篩選 collection A
+    2. 拿 A 的 sid 去 collection B 找同 sid 的資料
+    3. 比對 A.noticeDate == 轉成西元8碼的 B.priceDate，取出 B.closePrice
+    4. 回傳「A 的完整資料 + closePrice」
+    """
+    if isinstance(notice_date_condition, str):
+        match_notice_date = normalize_to_yyyymmdd(notice_date_condition)
+    else:
+        match_notice_date = notice_date_condition
+    
+    #print(notice_date_condition)
+    #print(match_notice_date)
+
+    pipeline = [
+        # 1. 先用 A.noticeDate 篩選 collection A
+        {"$match": {"noticeDate": notice_date_condition}},
+
+        # 2. 用 A 的 sid 去 B 找同 sid，且日期相等（A.noticeDate == B.priceDate 轉西元8碼）
+        {
+            "$lookup": {
+                "from": collection_b,
+                "let": {
+                    "a_sid": "$sid",
+                    "a_notice_date": "$noticeDate",
+                },
+                "pipeline": [
+                    {
+                        "$addFields": {
+                            "_b_yyyymmdd": match_notice_date
+                        }
+                    },
+                    {
+                        "$match": {
+                            "$expr": {
+                                "$and": [
+                                    {"$eq": ["$sid", "$$a_sid"]},
+                                    {"$eq": ["$priceDate", match_notice_date]},
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "$project": {
+                            "_id": 0,
+                            "closePrice": 1,
+                        }
+                    },
+                ],
+                "as": "_matched_b",
+            }
+        },
+    ]
+
+    if inner_join:
+        pipeline.append({"$match": {"_matched_b": {"$ne": []}}})
+
+    # 3. 保留 A 完整欄位並合併 closePrice
+    pipeline.extend(
+        [
+            {
+                "$addFields": {
+                    "closePrice": {
+                        "$ifNull": [
+                            {"$arrayElemAt": ["$_matched_b.closePrice", 0]},
+                            None,
+                        ]
+                    }
+                }
+            },
+            {
+                "$project": {
+                    "_matched_b": 0
+                }
+            },
+        ]
+    )
+
+    db_client = _initDB()
+    try:
+        db = db_client[db_name]
+        results = list(db[collection_a].aggregate(pipeline))
+        print(f"✅ 找到 {len(results)} 筆資料！" if results else "⚠️ 找不到任何資料。")
+        return results
+    finally:
+        db_client.close()
+
 '''
 # DB write in test
 test_data={"status": "success", "message": "daily sync"}

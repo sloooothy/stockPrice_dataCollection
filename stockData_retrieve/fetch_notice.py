@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 import re
 import os
 
-from MongoDB_op import upsertDB_byQuery, readDB_byQuery
+from MongoDB_op import upsertDB_byQuery, readDB_byQuery, query_a_join_b_close_price
 from dotenv import load_dotenv
 from inform_discord import discord_sendpost, gen_AnalyzedRes
 import stockTimer 
@@ -257,9 +257,8 @@ def execute_notice_mops_data(driver, wait, year, month, day, debug=False):
                             "selfMonth": single_data["selfMonth"]
                         }
                         #collection.update_one(filter_query, {"$set": single_data}, upsert=True)
-                        if not debug:
-                            upsertDB_byQuery(DB_NAME, NOTICE_COLLECTION, {"$set": single_data}, filter_query)
-                            print(f" 公司 {single_data['sid']} ({single_data['sname']}) 資料已同步！")
+                        upsertDB_byQuery(DB_NAME, NOTICE_COLLECTION, {"$set": single_data}, filter_query)
+                        print(f" 公司 {single_data['sid']} ({single_data['sname']}) 資料已同步！")
                     
                     driver.close()
                     driver.switch_to.window(main_window)
@@ -294,20 +293,23 @@ def convert_negative_number(num_str):
     return num_str
     
 # ── 資料通知 (Discord)──────────────────────────────
-def send_info(yyyy,mmmm,dddd,ai_req=False):
+def send_info(yyyy,mmmm,dddd,debug_mode=False,ai_req=False):
     if yyyy is not None and mmmm is not None and dddd is not None:
-        date_str=f"{yyyy}/{mmmm}/{dddd}"
+        date_str=f"{yyyy:03d}/{mmmm:02d}/{dddd:02d}"
     else: #未指定今日日期作為寫入日期
         today = datetime.date.today()
         roc_year = today.year - 1911
         date_str=f"{roc_year}/{today.strftime('%m/%d')}"
+    # fetch data from database
+    DAILY_COLLECTION = os.environ.get("DAILY_COLLECTION")
     query={
         "noticeDate": f"{date_str}",
     }
+    #res_list=readDB_byQuery(DB_NAME,NOTICE_COLLECTION,query)
+    res_list=query_a_join_b_close_price(DB_NAME,collection_a=NOTICE_COLLECTION,collection_b=DAILY_COLLECTION,notice_date_condition=date_str)
     
-    # fetch data from database
-    res_list=readDB_byQuery(DB_NAME,NOTICE_COLLECTION,query)
-    #print(res_list)
+    if debug_mode:
+        print(res_list)
     
     for stockInfo in res_list: #抓取股票資訊
         message=""
@@ -335,7 +337,13 @@ def send_info(yyyy,mmmm,dddd,ai_req=False):
             EPS:{stockInfo['selfMonthEPS']}
             EPS公告月份:{stockInfo['selfMonth']}
             """
-        discord_sendpost(DISCORD_WEBHOOK_URL, message)
+            # 增加收盤價
+            message+=f"【{date_str}】收盤價:{stockInfo['closePrice']}"
+
+        if debug_mode:
+            print(message)
+        else:
+            discord_sendpost(DISCORD_WEBHOOK_URL, message)
 # ── 參數解析與時間邏輯判定 ──────────────────────────────
 def get_target_date():
     """
@@ -366,14 +374,13 @@ def fetch_note(mops_year: str, mops_month: str, mops_day:str, debug_mode):
             execute_notice_mops_data(driver, wait, mops_year, mops_month, mops_day, debug_mode)
         finally:
             crawler.close()
-            if not debug_mode:
-                send_info(mops_year, mops_month, mops_day)
+            
 # ── 執行 ──────────────────────────────
 if __name__ == "__main__":
     yyyy, mmmm, dddd=get_target_date()
     debug_mode=False ##  debug
     fetch_note(yyyy, mmmm, dddd, debug_mode)
-    
+    send_info(yyyy, mmmm, dddd, debug_mode=debug_mode)
 
            
         
