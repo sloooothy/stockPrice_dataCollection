@@ -105,7 +105,7 @@ def parse_single_financial_block(block, debug=False):
         "fetchDate":date_str  
     }
     
-def filtering_subject(raw_data, includ_keywords = ['注意交易'], exclud_Keywords = ['債','終止上市'], correction_keywords = ["更正", "補正"]):
+def filtering_subject(raw_data, includ_keywords = ['公司有價證券'], exclud_Keywords = ['債','終止上市'], correction_keywords = ["更正", "補正"]):
     '''
     新增主旨排除條件 exclud_Keywords
     從新聞原始資料中，確認是否有新舊(更正)訊息，只保留新的主旨
